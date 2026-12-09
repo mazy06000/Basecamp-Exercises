@@ -78,7 +78,7 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 from basecamp_setup import connect
 
-claude = connect()
+claude = connect(big_model="claude-opus-5-5")  # Opus 5.5 instead of the default opus-4-8
 client = claude.client
 MODEL, FAST_MODEL, BIG_MODEL = claude.model, claude.fast_model, claude.big_model
 
@@ -146,10 +146,11 @@ class BenchmarkSuite:
                 len(group),
                 f"{statistics.mean(r.ttft for r in group) * 1000:.0f}",
                 f"{statistics.mean(r.total_time for r in group) * 1000:.0f}",
+                f"{statistics.median(r.total_time for r in group) * 1000:.0f}",   # NEW: the SLA metric
                 f"{statistics.mean(r.otps or 0 for r in group):.1f}",
-                f"${sum(r.cost or 0 for r in group) * 1000:.2f}",
+                f"${statistics.mean(r.cost or 0 for r in group) * 1000:.2f}",    # FIX: mean, not sum
             ])
-        headers = ["Test", "Runs", "TTFT(ms)", "TTC(ms)", "OTPS", "$/1K calls"]
+        headers = ["Test", "Runs", "TTFT(ms)", "TTC(ms)", "TTC p50(ms)", "OTPS", "$/1K calls"]
         return tabulate(rows, headers=headers, tablefmt="grid")
 
 
@@ -160,11 +161,13 @@ print("BenchmarkSuite ready")
 # **The streaming helper.** Streaming is the default posture for anything user-facing: the
 # analyst sees tokens immediately (TTFT) instead of waiting for the whole response (TTC), and
 # long responses can't hit HTTP timeouts. We watch the event stream for the first
-# `content_block_start` to stamp TTFT, then collect the final message.
+# **text** `content_block_start` to stamp TTFT (thinking blocks are hidden from the analyst), then collect the final message.
 
 # %%
 def _stream_request(messages, model, max_tokens=1024, system=None, **kwargs):
-    """Stream a request; return (ttft_seconds, total_seconds, final_message)."""
+    """Stream a request; return (ttft_seconds, total_seconds, final_message).
+    TTFT = first *visible* text block. Thinking models (Opus 5.5) open with a hidden
+    thinking block; stamping that would understate what the analyst actually waits."""
     ttft = None
     params = dict(model=model, max_tokens=max_tokens, messages=messages, **kwargs)
     if system is not None:
@@ -172,7 +175,8 @@ def _stream_request(messages, model, max_tokens=1024, system=None, **kwargs):
     start = time.perf_counter()
     with client.messages.stream(**params) as stream:
         for event in stream:
-            if ttft is None and event.type == "content_block_start":
+            if (ttft is None and event.type == "content_block_start"
+                    and event.content_block.type == "text"):          # FIX: text only
                 ttft = time.perf_counter() - start
         response = stream.get_final_message()
     total = time.perf_counter() - start
@@ -181,7 +185,8 @@ def _stream_request(messages, model, max_tokens=1024, system=None, **kwargs):
 
 def compute_otps(ttft, total_time, output_tokens):
     """Output Tokens Per Second, measured over generation time (TTC minus TTFT).
-    Time before the first token is waiting, not generating."""
+    Time before the first token is waiting, not generating.
+    Note: output_tokens includes hidden thinking tokens on thinking models."""
     gen_time = max(total_time - ttft, 1e-9)
     return output_tokens / gen_time, gen_time
 
@@ -199,23 +204,23 @@ print(f"TTFT {ttft*1000:.0f}ms · TTC {total*1000:.0f}ms · OTPS {otps:.1f} tok/
 # %% [markdown]
 # **Cache-aware cost.** Most cost functions you'll see in the wild price `input × rate +
 # output × rate` and stop. That misprices any cached workload badly: cache **writes** bill at
-# **1.25×** the input rate (5-minute TTL) and cache **reads** at **0.1×**. When you stand in
+# **1.25×** the input rate (5-minute TTL) and cache **reads** at **0.1×** (**0.05×** on Opus 5.5). When you stand in
 # front of a client CFO, your unit economics need all four terms.
 #
-# | Model | Input $/MTok | Output $/MTok |
-# |---|---|---|
-# | Haiku 4.5 | $1.00 | $5.00 |
-# | Sonnet 5 | $3.00 | $15.00 |
-# | Opus 4.8 | $5.00 | $25.00 |
+# | Model | Input $/MTok | Output $/MTok | Cache read $/MTok |
+# |---|---|---|---|
+# | Haiku 4.5 | $1.00 | $5.00 | $0.10 |
+# | Sonnet 5 | $2.00 | $10.00 | $0.20 |
+# | Opus 5.5 | $4.00 | $20.00 | $0.20 |
 #
-# *(Verify against the pricing page before quoting in a deliverable — table cached June 2026.
+# *(Verify against the pricing page before quoting in a deliverable — table updated December 2026.
 # Batch API runs at 50% of everything; that lever arrives in Part 4.)*
 
 # %%
 PRICING = {
     MODEL_HAIKU:  {"input": 1.00, "output": 5.00},
-    MODEL_SONNET: {"input": 3.00, "output": 15.00},
-    MODEL_OPUS:   {"input": 5.00, "output": 25.00},
+    MODEL_SONNET: {"input": 2.00, "output": 10.00},  # claude-sonnet-5 (3/15 was Sonnet 4.6 pricing)
+    MODEL_OPUS:   {"input": 4.00, "output": 20.00, "cache_read_mult": 0.05},  # Opus 5.5: cache reads $0.20/MTok
 }
 CACHE_WRITE_MULT = 1.25   # 5-minute TTL cache writes
 CACHE_READ_MULT = 0.10
@@ -230,7 +235,7 @@ def calculate_cost(model: str, usage) -> float:
     return (
         usage.input_tokens * p["input"]
         + cache_write * p["input"] * CACHE_WRITE_MULT
-        + cache_read * p["input"] * CACHE_READ_MULT
+        + cache_read * p["input"] * p.get("cache_read_mult", CACHE_READ_MULT)
         + usage.output_tokens * p["output"]
     ) / 1e6
 
@@ -372,8 +377,8 @@ AMENDMENT NO. 2 (executed and effective). The parties agree as follows: Section 
 ]
 
 # Gold labels — prepared by hand, the way an associate would on a real engagement.
-# risk_tier rule (also stated in the playbook): HIGH = change-of-control consent required AND
-# no liability cap; MEDIUM = exactly one of those red flags; LOW = neither.
+# risk_tier rule (also stated in the playbook): HIGH = change-of-control consent OR termination
+# right AND no liability cap; MEDIUM = exactly one of those red flags; LOW = neither.
 GOLD = {
     "C-101": {"auto_renewal": True,  "change_of_control": False, "liability_cap_usd": 250000,
               "governing_law": "Delaware",          "risk_tier": "LOW"},
@@ -484,8 +489,8 @@ def _build_playbook() -> str:
         parts.append(f"- {note}")
     parts.append(WORKED_EXAMPLES)
     text = "\n".join(parts)
-    # Pad deterministically past the largest minimum cacheable prefix (4096 tokens on
-    # Opus/Haiku; ~4 chars per token) so the caching lever works on every model.
+    # Pad deterministically past the largest minimum cacheable prefix in our portfolio
+    # (4096 tokens on Haiku 4.5; ~4 chars per token) so the caching lever works on every model.
     annex = "\n\n## Annex: clause library (deal-team annotated re-issue)\n" + "\n".join(
         f"### {n}\n{d}\nRed flag note: {r}\n" for n, d, r in CLAUSE_LIBRARY)
     while len(text) < 22000:
@@ -520,17 +525,30 @@ def _normalize_cap(value):
         return None
 
 
+def _as_bool(value):
+    """Strict boolean: a real bool, or the strings "true"/"false". Anything else → None (fails)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
+
+
 def grade_fields(fields: dict, gold: dict) -> dict:
-    """Per-field pass/fail for one contract."""
-    f = fields or {}
+    """Per-field pass/fail for one contract. A missing or garbled field FAILS — it is never
+    read as False/None (an empty output used to score 8/30 for free)."""
+    f = fields if isinstance(fields, dict) else {}
     checks = {}
-    checks["auto_renewal"] = bool(f.get("auto_renewal")) == gold["auto_renewal"]
-    checks["change_of_control"] = bool(f.get("change_of_control")) == gold["change_of_control"]
-    cap = _normalize_cap(f.get("liability_cap_usd"))
-    if gold["liability_cap_usd"] is None:
-        checks["liability_cap_usd"] = cap is None
+    checks["auto_renewal"] = _as_bool(f.get("auto_renewal")) == gold["auto_renewal"]
+    checks["change_of_control"] = _as_bool(f.get("change_of_control")) == gold["change_of_control"]
+    if "liability_cap_usd" not in f:          # null is an answer ("no cap"); a missing key is not
+        checks["liability_cap_usd"] = False
     else:
-        checks["liability_cap_usd"] = cap is not None and abs(cap - gold["liability_cap_usd"]) < 1
+        cap = _normalize_cap(f["liability_cap_usd"])
+        if gold["liability_cap_usd"] is None:
+            checks["liability_cap_usd"] = cap is None
+        else:
+            checks["liability_cap_usd"] = cap is not None and abs(cap - gold["liability_cap_usd"]) < 1
     gl, gg = str(f.get("governing_law") or "").lower(), gold["governing_law"].lower()
     checks["governing_law"] = bool(gl) and (gg in gl or gl in gg)
     checks["risk_tier"] = str(f.get("risk_tier") or "").strip().upper() == gold["risk_tier"]
@@ -715,11 +733,11 @@ print(f"\n  SLA check: p50 ≤ 5s → {sla_p50}   ·   accuracy ≥ 90% → "
 # Caching is a **prefix match**: tools → system → messages, and any byte change invalidates
 # everything after it. Our playbook is a frozen prefix by design. Mark it with `cache_control`
 # and the API stores the processed prefix: the first call pays a **1.25×** write premium;
-# every call inside the TTL (5 min) reads it back at **0.1×** — and skips reprocessing it,
+# every call inside the TTL (5 min) reads it back at **0.1×** (**0.05× on Opus 5.5**) — and skips reprocessing it,
 # which also cuts TTFT.
 #
-# Field notes for client work: minimum cacheable prefix is **4096 tokens on Opus/Haiku, 2048
-# on Sonnet** (shorter prefixes silently don't cache); keep volatile content — timestamps,
+# Field notes for client work: minimum cacheable prefix is **4096 tokens on Haiku 4.5, 1024
+# on Sonnet 5, 512 on Opus 5.5** (shorter prefixes silently don't cache); keep volatile content — timestamps,
 # request IDs, the contract itself — *after* the cached block; and verify with
 # `usage.cache_read_input_tokens`, not vibes.
 
@@ -892,9 +910,11 @@ print(f"v0 two-pass TTC on this contract was {BASELINE['rows'][0]['elapsed']:.1f
 # %%
 seq = run_portfolio(lambda c: extract_structured(c, model=MODEL_SONNET), workers=0)
 par = run_portfolio(lambda c: extract_structured(c, model=MODEL_SONNET), workers=4)
-print(f"Sequential portfolio wall-clock: {seq['wall_s']:.0f}s")
-print(f"Parallel (warm-first, 4 workers): {par['wall_s']:.0f}s")
+for label, r in (("Sequential", seq), ("Parallel (warm-first, 4 workers)", par)):
+    print(f"{label:34s} wall-clock {r['wall_s']:4.0f}s · p50 {r['p50_s']:.1f}s/contract · "
+          f"${r['cost_per_contract']:.4f}/contract")
 print(f"Accuracy held at {par['accuracy']*100:.0f}% — speed that costs accuracy is not speed.")
+print("Parallelism shrinks the batch wall-clock, not the per-contract p50 the SLA is written on.")
 
 # %% [markdown]
 # ## Lever 6 — Two-speed architecture: the Batch API lane
@@ -988,20 +1008,36 @@ CONFIG = {
     # Lever 2 — routing. Try: triage_routing=True, routine_model=MODEL_HAIKU,
     #                         complex_model=MODEL_SONNET
     "triage_routing": False,
-    "routine_model": MODEL_OPUS,
-    "complex_model": MODEL_OPUS,
+    "routine_model": MODEL_HAIKU,    # config D (frozen): one Haiku call for every contract;
+    "complex_model": MODEL_HAIKU,    # triage adds ~1 s for nothing when Haiku already scores 30/30
 
     # Lever 1 — cache the playbook prefix
-    "cache_playbook": False,
+    "cache_playbook": True,
 
     # Lever 3 + the round-trip collapse — one schema pass instead of briefing → essay → JSON
-    "structured_single_pass": False,
-    "max_tokens": 8000,           # right-size once output is disciplined (~1000)
-    "effort": None,               # "low" | "medium" | "high" — Sonnet/Opus only
+    "structured_single_pass": True,
+    "max_tokens": 1000,           # right-size once output is disciplined (~1000)
+    "effort": "low",              # "low" | "medium" | "high" — Sonnet/Opus only. On Sonnet 5 /
+                                  # Opus 5.5 this is the main latency dial (default effort thinks)
 
     # Lever 5 — portfolio concurrency (0 = sequential; warm-first is automatic)
     "parallel_workers": 0,
+
+    # Off-script — the risk rubric is a deterministic rule: compute risk_tier in code
+    # from the two extracted red flags instead of trusting the model's arithmetic
+    "derive_risk_tier": True,
 }
+
+
+def derive_risk_tier(fields):
+    """The playbook's risk rubric, applied in code: HIGH = change-of-control restriction AND no
+    cap; MEDIUM = exactly one; LOW = neither. Only fixes rubric slips, not misread clauses."""
+    if not isinstance(fields, dict) or "change_of_control" not in fields             or "liability_cap_usd" not in fields:
+        return fields                      # incomplete output: leave it to the grader to fail
+    coc = _as_bool(fields["change_of_control"]) is True
+    no_cap = _normalize_cap(fields["liability_cap_usd"]) is None
+    fields["risk_tier"] = "HIGH" if coc and no_cap else "MEDIUM" if coc or no_cap else "LOW"
+    return fields
 
 
 def clausescan_v1(contract: dict) -> dict:
@@ -1053,6 +1089,9 @@ def clausescan_v1(contract: dict) -> dict:
         calls.append((model, r2.usage))
         fields = extract_json(text_of(r2))
 
+    if CONFIG.get("derive_risk_tier"):
+        fields = derive_risk_tier(fields)
+
     return {"fields": fields, "calls": calls, "elapsed": time.perf_counter() - t0}
 
 
@@ -1079,6 +1118,8 @@ def run_scorecard(pipeline, label="clausescan_v1", contracts=CONTRACTS, gold=GOL
         levers.append(f"effort-{CONFIG['effort']}")
     if CONFIG.get("parallel_workers"):
         levers.append(f"parallel-x{CONFIG['parallel_workers']}")
+    if CONFIG.get("derive_risk_tier"):
+        levers.append("rule-in-code")
     gate = "" if report["accuracy"] >= 0.90 else "  ⛔ accuracy gate failed — score zeroed"
     print(f"\n  ENGAGEMENT SCORE: {score}  (v0 baseline = 100){gate}")
     print(f"  📋 leaderboard line →  SCORE {score} · acc {report['accuracy']*100:.0f}% · "
@@ -1144,7 +1185,7 @@ HOLDOUT_GOLD = {
               "governing_law": "Singapore", "risk_tier": "MEDIUM"},
 }
 
-RUN_HOLDOUT = False  # flip to True when your CONFIG is final
+RUN_HOLDOUT = True   # flip to True when your CONFIG is final — config D frozen, run once
 if RUN_HOLDOUT:
     run_scorecard(clausescan_v1, label="clausescan_v1 — HOLDOUT",
                   contracts=HOLDOUT_CONTRACTS, gold=HOLDOUT_GOLD)
@@ -1209,6 +1250,47 @@ def steering_committee_slide(baseline: dict, optimized: dict, a=ASSUMPTIONS):
 
 
 steering_committee_slide(BASELINE, my_report)
+
+
+# ── Honest scaling: only the contract text grows ×8 in production ─────────────────────────
+# The cached playbook, the instruction and a schema-bound output do not grow with the document.
+# v0's generated prose is unknowable without production runs, so v0 is shown as a range:
+# low = prose fixed, high = everything ×8 (the slide above).
+
+def contract_tokens(model):
+    """Mean tokens of one sample contract on this model's tokenizer (count_tokens is free)."""
+    base = client.messages.count_tokens(
+        model=model, messages=[{"role": "user", "content": "x"}]).input_tokens
+    return statistics.mean(
+        client.messages.count_tokens(
+            model=model, messages=[{"role": "user", "content": "x" + c["text"]}]).input_tokens - base
+        for c in CONTRACTS)
+
+
+def scaled_cpc(lab_cpc, model, contract_reads, a=ASSUMPTIONS):
+    """Lab $/contract + the extra production contract text, billed as uncached input.
+    contract_reads = times one contract is sent as input (v0: 2 passes; one-pass: 1)."""
+    extra = (a["production_scale_factor"] - 1) * contract_tokens(model) * contract_reads
+    return lab_cpc + extra * PRICING[model]["input"] / 1e6
+
+
+def honest_slide(baseline, optimized, a=ASSUMPTIONS):
+    n, rev = a["contracts_in_estate"], a["contracts_in_estate"] * a["fee_per_contract"]
+    blend = a["interactive_share"] + a["batch_share"] * BATCH_DISCOUNT
+    reads = 1 if CONFIG["structured_single_pass"] else 2
+    v0_low = scaled_cpc(baseline["cost_per_contract"], MODEL_OPUS, 2) * n
+    v0_high = baseline["cost_per_contract"] * a["production_scale_factor"] * n
+    opt = scaled_cpc(optimized["cost_per_contract"], CONFIG["routine_model"], reads) * blend * n
+    m = lambda c: f"{(rev - c) / rev * 100:.0f}%"
+    print(tabulate([
+        ["Estate COGS (248K docs)", f"${v0_low:,.0f} – ${v0_high:,.0f}", f"${opt:,.0f}"],
+        ["Engagement margin", f"{m(v0_low)} – {m(v0_high)}", m(opt)],
+        ["vs $4,960 COGS cap", f"{v0_low/4960:.0f}× – {v0_high/4960:.0f}× over",
+         f"{opt/4960*100:.0f}% of cap"],
+    ], headers=["Honest scaling", "v0 (low – high)", "Optimized"], tablefmt="grid"))
+
+
+honest_slide(BASELINE, my_report)
 
 # %% [markdown]
 # # Wrap-up — the levers, as a client checklist
