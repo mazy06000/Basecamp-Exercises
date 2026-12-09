@@ -178,7 +178,7 @@ Version fixed **before** the run: v3 (same judge score as v2, half the calls, no
 - **t_j_socks_vs_hat 2/5 (baseline 5/5)**, two new failure modes:
   - Headline-first: a bold "3 pairs of socks is cheaper!" followed by a self-correction. Same pattern as the step-9 hallucinations: the model commits to a sentence before checking.
   - "Hat is cheaper by **$10.00**" (really $9.98, never computed). **Guardrail loophole**: $10.00 is within the ±0.01 tolerance of the socks price $9.99, so it passed as "supported".
-- Judge noise: runs 2 and 3 contain the same self-contradiction; the judge passed one and failed the other. 44/44 calibration did not cover self-contradicting answers.
+- Judge noise: runs 2 and 3 contain the same self-contradiction; the judge passed one and failed the other. The 46-case calibration did not cover self-contradicting answers.
 
 ## Conclusions
 
@@ -187,3 +187,35 @@ Version fixed **before** the run: v3 (same judge score as v2, half the calls, no
 3. **Code guardrails catch what prompts can't, but get gamed at their edges** (amount pinned to the wrong combo; ±0.01 tolerance next to a real price). Pair them with a judge.
 4. **Calibrate the judge and keep refining it**: calibration found a crash and an ambiguous criterion, and the test still exposed an uncalibrated case (self-contradiction).
 5. **Fighting tool design with prompt rules backfires**: rule 4 helped shoes 0→1/5 but broke piano and laptop. Next step would be tool-level (no enum, normalization in code, an explicit "not in catalog" error), with a fresh test set since this one is now spent.
+
+## Summary — what was wrong and what we did
+
+### The agent
+
+| Problem | Evidence | Fix | Result |
+|---|---|---|---|
+| Didn't know it was a clothing store; invented its scope | "What do you sell?" → "electronics, books, food" | v1: shop role + catalog item names in the system prompt | Judge task 5/5 (lists the 12 items) |
+| Didn't realise `get_product` returns a price; asked the customer instead | 0 tool calls on discount / plural; total query 2/5 | v1: real tool descriptions ("unit price in US dollars"), rules "prices only from get_product, never ask the customer" | Tool use stable in every run; train 42%→98% |
+| Exact-match lookup broke on case, plurals, synonyms | `HOODIE`, `dresses`, `shoes` → `Error: '...'`, no retry | v1: `enum` of the 12 catalog keys on `product` | 5/5 on all such tasks in train, dev and test |
+| Mental math, unknown operators silently returning `None` | `calculate("multiply")` → `None` | v1: `enum` on `op`, rule "all arithmetic via calculate", percentage hint in the spec | All math tasks 5/5 in train, dev, test |
+| Invented prices (1 in 8 footwear requests) | "sneakers for $45.00" with no tool call (5/120 probes) | v2: code guardrail: every `$` amount must match a tool result or the query, else retry, else no-price fallback | 0/120 |
+| Open-ended answers: 21–35 tool calls, totals pinned to the wrong combo | Budget answer "Sneakers + T-shirt + Socks = $99.98" (really $109.97) | v3: rule "at most 3 options, each total computed and stated next to its own items" | Calls halved (8–18), no misattributed totals |
+| Never says an item isn't carried | "Our sneakers are $74.99" for shoes | v3: rule defining "in the catalog" | **Not fixed**: shoes 1/5; broke piano and laptop ("A hat costs $19.99") |
+
+### The eval itself
+
+| Problem | Fix |
+|---|---|
+| Fixing and measuring on the same tasks would measure the fix, not the agent | Three splits (train / dev / locked test, different items, numbers, wording), test run once, version chosen before it |
+| One run hides instability (a task flipped 0 ↔ 5 tool calls) | 5 runs per evaluation, per-task pass rate; 30-run targeted probes for rare failures |
+| Graders pass by accident (`"9.99"` in `"49.99"`, a number anywhere in the text) | `response_numeric` with expected values that are never a catalog price or a number from the query |
+| `tool_use` can pass a call that failed (case-insensitive match) | Always paired with an outcome check |
+| Open answers can't be graded by strings | Opus 5.5 judge, structured PASS/FAIL, one criterion per call, sees tool results |
+| Judge crashed on thinking blocks; one criterion was ambiguous | Read the first text block; reworded GROUNDED to correctness; calibration 46/46 twice |
+
+### Still open
+
+- Saying "not carried" without overreaching (shoes, piano, laptop): needs a tool-level fix (no `enum`, normalization in code, explicit "not in catalog" error), not more prompt rules.
+- Guardrail edges: ±0.01 tolerance accepts a wrong amount next to a real price ($10.00 vs $9.99); it checks that an amount exists, not what it is attached to.
+- Headline-first answers that contradict themselves, and a judge that grades them inconsistently.
+- The test set is spent: any v4 needs a fresh held-out set.
