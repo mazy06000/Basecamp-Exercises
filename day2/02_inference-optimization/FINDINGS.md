@@ -226,6 +226,8 @@ Caveats the slide does not show:
 
 **Result:** v0 → config D (Haiku 4.5, cached playbook, one structured pass, risk rule in code). Accuracy 100% → 100% (holdout 10/10), p50 51.2 s → 1.35 s (38×), $0.197 → $0.0015 per contract (130×), median score ≈ 8,400. Estate COGS ≈ $508 with honest scaling, 10% of the $4,960 cap.
 
+**Why Haiku:** once the output is schema-bound and the risk rule runs in code, Haiku 4.5 matches Sonnet 5's 100% on the sample (and scores 10/10 on the holdout) at 2.8× lower cost ($0.0015 vs $0.0042 per contract) with a slightly faster p50 (1.35 s vs 1.74 s), while Opus 5.5 brought no accuracy gain on any contract and costs about 5× more per call ($0.0083 warm), so the cheapest model that passes the eval wins.
+
 ### The pipeline (v0)
 
 | Problem | Evidence | Fix | Result |
